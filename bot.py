@@ -26,7 +26,7 @@ from telegram.ext import (
 )
 
 from logging_config import configure_logging
-from max_sender import send_to_max
+from max_sender import DocumentSendState, send_to_max
 
 
 load_dotenv(Path(__file__).parent / ".env")
@@ -319,6 +319,7 @@ async def _send_job_with_retry(job: "BridgeJob", max_attempts: int = 2, retry_de
     (Playwright timeout, отвалившаяся сессия) вторая попытка через
     retry_delay сек обычно проходит — open browser в send_to_max
     создаётся заново для каждой попытки."""
+    document_state = DocumentSendState() if job.document_path else None
     for attempt in range(1, max_attempts + 1):
         try:
             ok = await asyncio.wait_for(
@@ -327,6 +328,7 @@ async def _send_job_with_retry(job: "BridgeJob", max_attempts: int = 2, retry_de
                     photo_path=job.photo_path,
                     document_path=job.document_path,
                     document_name=job.document_name,
+                    document_state=document_state,
                 ),
                 timeout=MAX_SEND_TIMEOUT,
             )

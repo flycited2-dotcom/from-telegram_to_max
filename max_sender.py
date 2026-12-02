@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
 log = logging.getLogger(__name__)
@@ -15,6 +17,12 @@ MAX_CHAT_URL = os.environ["MAX_CHAT_URL"]
 SESSION_FILE = str(Path(__file__).parent / "max_session.json")
 DEBUG_DIR = Path(__file__).parent / "debug"
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class DocumentSendState:
+    caption_sent: bool = False
+    previous_file_count: Optional[int] = None
 
 
 async def _save_debug(page, name: str):
@@ -348,110 +356,52 @@ async def _attach_photo(page, photo_path: str) -> bool:
         return False
 
 
-async def _send_document_via_menu(page, doc_path: str, doc_name: str) -> bool:
-    """MAX-style: клик скрепка → пункт «Файл» → передать файл.
-    После set_files MAX отправляет файл немедленно как отдельное сообщение
-    (без модального превью и без caption). Возвращает True, если file_chooser
-    отработал — это означает, что файл ушёл."""
-    path = Path(doc_path)
+def _document_in_history(page, name: str):
+    return page.locator('.message--isOut [data-message-double-click-ignore] button').filter(
+        has=page.get_by_text(name, exact=True),
+    )
 
-    if not path.exists():
-        log.error("Документ не найден: %s", doc_path)
+
+async def _wait_document_in_history(page, name: str, previous_count: int) -> bool:
+    try:
+        # nth позволяет отличить новую отправку от старого файла с тем же именем.
+        await _document_in_history(page, name).nth(previous_count).wait_for(timeout=45000)
+        return True
+    except PlaywrightTimeout:
+        log.warning("Новый файл %s не найден в истории MAX", name)
         return False
 
-    if path.stat().st_size <= 0:
-        log.error("Документ пустой: %s", doc_path)
-        return False
 
+async def _send_document_via_menu(page, path: Path, name: str, state: DocumentSendState) -> bool:
     try:
         composer = await _wait_composer(page)
+        upload_button = composer.get_by_role("button", name="Загрузить файл", exact=True)
+        await upload_button.click(timeout=15000)
 
-        log.info("Прикрепляем документ через меню Max: скрепка -> Файл")
+        file_menu_item = page.get_by_role("menuitem", name="Файл", exact=True)
+        async with page.expect_file_chooser(timeout=15000) as chooser:
+            await file_menu_item.click(timeout=10000)
+        await (await chooser.value).set_files(str(path))
 
-        upload_button = composer.locator('button[aria-label="Загрузить файл"]').first
-        await upload_button.wait_for(state="visible", timeout=45000)
+        draft = composer.get_by_label("Вложения сообщения", exact=True)
+        attachment = draft.get_by_label(name, exact=True)
+        # MAX показывает активную кнопку отправки даже во время загрузки.
+        # Описание файла появляется вместо индикатора после загрузки.
+        await attachment.locator(".cover--file .description").wait_for(timeout=120000)
+        send = composer.get_by_role("button", name="Отправить сообщение", exact=True)
+        await send.click(trial=True, timeout=60000)
 
-        await upload_button.click(force=True)
-        await page.wait_for_timeout(1000)
+        state.previous_file_count = await _document_in_history(page, name).count()
+        await send.click(timeout=15000)
+        # Перезагрузка убирает локальный черновик и сообщения, которые
+        # веб-клиент мог показать до подтверждения сервером.
+        if await _wait_document_in_history(page, name, state.previous_file_count):
+            await page.reload(wait_until="domcontentloaded", timeout=60000)
+            if await _wait_document_in_history(page, name, state.previous_file_count):
+                return True
 
-        file_menu_selectors = [
-            'text="Файл"',
-            'button:has-text("Файл")',
-            '[role="button"]:has-text("Файл")',
-            'div:has-text("Файл")',
-        ]
-
-        clicked_menu = False
-
-        for selector in file_menu_selectors:
-            try:
-                item = page.locator(selector).first
-                await item.wait_for(state="visible", timeout=3000)
-
-                log.info("Найден пункт меню документа: %s", selector)
-
-                async with page.expect_file_chooser(timeout=10000) as fc_info:
-                    await item.click(force=True)
-
-                file_chooser = await fc_info.value
-                await file_chooser.set_files(str(path))
-
-                clicked_menu = True
-                log.info("Файл передан через file chooser после пункта 'Файл'")
-                break
-
-            except Exception as exc:
-                log.warning("Пункт меню/chooser не сработал %s: %s", selector, exc)
-
-        if not clicked_menu:
-            log.warning("File chooser через пункт меню не пойман, пробуем input[type=file] после открытия меню")
-
-            try:
-                file_inputs = page.locator('input[type="file"]')
-                count = await file_inputs.count()
-                log.info("input[type=file] после меню: %s", count)
-
-                for i in range(count):
-                    try:
-                        file_input = file_inputs.nth(i)
-                        await file_input.set_input_files(str(path))
-                        await page.wait_for_timeout(1000)
-
-                        handle = await file_input.element_handle()
-
-                        if handle:
-                            await page.evaluate(
-                                """
-                                (el) => {
-                                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                                    el.dispatchEvent(new Event('blur', { bubbles: true }));
-                                }
-                                """,
-                                handle,
-                            )
-
-                        clicked_menu = True
-                        log.info("Файл передан через input[type=file] #%s после меню", i)
-                        break
-
-                    except Exception as exc:
-                        log.warning("input[type=file] #%s после меню не сработал: %s", i, exc)
-
-            except Exception as exc:
-                log.warning("Ошибка fallback input после меню: %s", exc)
-
-        if not clicked_menu:
-            log.error("Не удалось передать документ в Max")
-            await _save_debug(page, "doc_menu_file_not_passed")
-            return False
-
-        # MAX отправляет файл сразу после set_files (без preview/caption).
-        # Дадим серверу время обработать аплоад.
-        await page.wait_for_timeout(5000)
-        log.info("Файл передан в MAX через меню — уйдёт отдельным сообщением: %s", doc_name)
-        return True
-
+        await _save_debug(page, "doc_send_not_confirmed")
+        return False
     except Exception as exc:
         log.exception("Ошибка отправки документа через меню: %s", exc)
         await _save_debug(page, "doc_send_menu_exception")
@@ -550,6 +500,7 @@ async def send_to_max(
     photo_path: Optional[str] = None,
     document_path: Optional[str] = None,
     document_name: Optional[str] = None,
+    document_state: Optional[DocumentSendState] = None,
 ) -> bool:
     text = text or ""
 
@@ -598,35 +549,31 @@ async def send_to_max(
                 if not photo_attached:
                     log.error("Фото не прикрепилось. Если есть текст — отправим только текст.")
 
-            doc_present = bool(document_path and os.path.exists(document_path))
+            if document_path:
+                path = Path(document_path)
+                if not path.is_file() or path.stat().st_size == 0:
+                    log.error("Документ отсутствует или пуст: %s", path)
+                    return False
 
-            # Документ: UI MAX не даёт подписи к файлу — пункт «Файл» отправляет
-            # файл сразу через file_chooser. Поэтому документ всегда летит
-            # отдельным сообщением. Для естественного порядка сначала шлём
-            # текст (caption Telegram-поста окажется выше файла), потом файл.
-            if doc_present:
-                if text.strip():
-                    text_ok = await _type_text(page, text)
-                    if text_ok:
-                        text_send_ok = await _click_send(page)
-                        if text_send_ok:
-                            log.info("Текст отправлен (1/2)")
-                        else:
-                            log.warning("Текст не отправился, всё равно пробуем отправить файл")
-                        await page.wait_for_timeout(2500)
-                    else:
-                        log.warning("Текст не введён, идём дальше с файлом")
+                state = document_state if document_state is not None else DocumentSendState()
+                name = document_name or path.name
+                if text.strip() and not state.caption_sent:
+                    if not await _type_text(page, text) or not await _click_send(page):
+                        return False
+                    state.caption_sent = True
+                    log.info("Подпись к документу отправлена")
 
-                doc_send_ok = await _send_document_via_menu(
-                    page,
-                    document_path,
-                    document_name or Path(document_path).name,
-                )
+                if state.previous_file_count is None:
+                    doc_send_ok = await _send_document_via_menu(page, path, name, state)
+                else:
+                    # После клика исход может быть неизвестен. Сверяем историю
+                    # в новом браузере, чтобы не отправить тот же файл повторно.
+                    doc_send_ok = await _wait_document_in_history(page, name, state.previous_file_count)
 
                 await context.storage_state(path=SESSION_FILE)
 
                 if doc_send_ok:
-                    log.info("Файл отправлен (2/2)")
+                    log.info("Файл найден в истории MAX: %s", name)
                     return True
 
                 log.error("Файл не отправлен")
